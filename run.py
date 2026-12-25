@@ -3,9 +3,11 @@
   python run.py             the MAPF demo: plan alone, resolve conflicts, drive
   python run.py warehouse   robots that keep fetching and delivering orders
   python run.py compare     the warehouse without and with MAPF, side by side
+  python run.py online-offline   orders as a surprise and known in advance, side by side
 """
 import argparse
 import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -18,7 +20,8 @@ from warehouse.simulation import Simulation
 
 ROOT = Path(__file__).resolve().parent
 MAX_STEPS = 5000
-DEFAULTS = {"demo": ("depot", 10, 26), "warehouse": ("warehouse", 8, 1), "compare": ("small", 6, 1)}
+DEFAULTS = {"demo": ("depot", 10, 26), "warehouse": ("warehouse", 8, 1), "compare": ("small", 6, 1),
+            "online-offline": ("small", 6, 1)}
 
 
 def parse_args():
@@ -27,13 +30,18 @@ def parse_args():
     p.add_argument("--robots", type=int, help="number of robots")
     p.add_argument("--map", help="depot, warehouse, small, original, or your own map file")
     p.add_argument("--seed", type=int, help="same seed, same run")
-    p.add_argument("--orders", type=int, default=30, help="orders to deliver (warehouse, compare)")
+    p.add_argument("--orders", type=int, default=30, help="orders to deliver (all modes but the demo)")
     p.add_argument("--planner", choices=["cbs", "prioritized", "independent"], default="cbs",
-                   help="planner for the warehouse mode")
+                   help="planner for the warehouse and online-offline modes")
+    p.add_argument("--offline", dest="arrival", action="store_const", const="offline", default="online",
+                   help="all orders are known in advance (warehouse, compare)")
+    p.add_argument("--urgent", type=float, default=0.2, metavar="SHARE",
+                   help="share of urgent orders, 0 to 1")
+    p.add_argument("--rate", type=float, default=0.35, help="new orders per step, up to 1")
     p.add_argument("--headless", action="store_true", help="no window, only print the results")
     p.add_argument("--save", metavar="FILE", help="save a .gif recording, or a .png picture (demo only)")
-    p.add_argument("--start", type=int, default=0, help="first step to record (warehouse, compare)")
-    p.add_argument("--steps", type=int, default=60, help="steps to record (warehouse, compare)")
+    p.add_argument("--start", type=int, default=0, help="first step to record (not for the demo)")
+    p.add_argument("--steps", type=int, default=60, help="steps to record (not for the demo)")
     args = p.parse_args()
     name, robots, seed = DEFAULTS[args.mode]
     args.map = args.map or name
@@ -51,6 +59,11 @@ def load_map(name):
     return Grid.load(path)
 
 
+def make_simulation(args, robots, planner, arrival):
+    return Simulation(load_map(args.map), robots, args.orders, planner or args.planner, args.seed,
+                      arrival=arrival, urgent_share=args.urgent, order_rate=args.rate)
+
+
 def print_stats(stats):
     print()
     for name, value in stats.items():
@@ -61,16 +74,16 @@ def print_stats(stats):
 
 # --- what each mode shows ---------------------------------------------------
 class DemoScene:
-    size = (1600, 1000)
-    keys = "N: new problem   R: replay"
+    size, MOST_ROBOTS = (1600, 1000), 16  # more take too long to solve live
+    keys = "+/-: robots   N: new problem   R: replay"
 
     def __init__(self, args, make_painter):
         self.args, self.make_painter = args, make_painter
-        self.load(args.seed)
+        self.load(args.seed, args.robots)
 
-    def load(self, seed):
+    def load(self, seed, robots):
         from warehouse.demo_view import DemoView
-        self.problem = Problem(load_map(self.args.map), self.args.robots, seed)
+        self.problem = Problem(load_map(self.args.map), robots, seed)
         self.view, self.now = DemoView(self.problem, self.make_painter), 0.0
 
     def advance(self, seconds):
@@ -83,7 +96,11 @@ class DemoScene:
         if key == "r":
             self.now = 0.0
         elif key == "n":
-            self.load(self.problem.seed + 1)
+            self.load(self.problem.seed + 1, len(self.problem.starts))
+        elif key in ("plus", "minus"):
+            robots = len(self.problem.starts) + (1 if key == "plus" else -1)
+            if 1 <= robots <= max(self.MOST_ROBOTS, self.args.robots):
+                self.load(self.problem.seed, robots)
 
     def click(self, pixel):
         pass
@@ -94,21 +111,40 @@ class DemoScene:
 
 class WarehouseScene:
     GAP, STEPS_PER_SECOND = 14, 4
-    keys = "N: new order   P: routes"
+    keys = "+/-: robots   N: order   U: urgent order   O: online/offline   P: routes"
+    # mode: (title, planner, how orders are known) for each warehouse shown
+    SIDE_BY_SIDE = {
+        "compare": [("WITHOUT MAPF", "independent", None), ("WITH MAPF", "cbs", None)],
+        "online-offline": [("ONLINE", None, "online"), ("OFFLINE", None, "offline")],
+    }
 
     def __init__(self, args, make_painter):
         from warehouse.renderer import Renderer
-        compare = args.mode == "compare"
-        planners = ["independent", "cbs"] if compare else [args.planner]
-        self.sims = [Simulation(load_map(args.map), args.robots, args.orders, p, args.seed)
-                     for p in planners]
+        self.args, self.arrival, self.robots = args, args.arrival, args.robots
+        self.shown = self.SIDE_BY_SIDE.get(args.mode, [(None, None, None)])
+        self.sims = self.make_sims()
         self.views, left = [], 0
-        for sim, title in zip(self.sims, ("WITHOUT MAPF", "WITH MAPF") if compare else (None,)):
-            view = Renderer(sim, lambda size: make_painter(size, left), not compare, title)
+        for sim, (title, _, _) in zip(self.sims, self.shown):
+            view = Renderer(sim, lambda size: make_painter(size, left), len(self.sims) == 1, title,
+                            score="order time" if args.mode == "online-offline" else "crashes")
             self.views.append(view)
             left += view.size[0] + self.GAP
         self.size = (left - self.GAP, max(v.size[1] for v in self.views))
         self.progress = 1.0
+
+    def make_sims(self):
+        return [make_simulation(self.args, self.robots, planner, arrival or self.arrival)
+                for _, planner, arrival in self.shown]
+
+    def restart(self, arrival):
+        """The same orders again, handled the other way."""
+        if arrival == self.arrival or self.args.mode == "online-offline":
+            return
+        self.arrival, self.progress = arrival, 1.0
+        self.robots = sum(not r.leaving for r in self.sims[0].robots)
+        self.sims = self.make_sims()
+        for view, sim in zip(self.views, self.sims):
+            view.sim = sim
 
     @property
     def finished(self):
@@ -119,27 +155,56 @@ class WarehouseScene:
             sim.step()
 
     def advance(self, seconds):
-        self.progress += seconds * self.STEPS_PER_SECOND
+        if self.progress < 1:
+            self.progress = min(1, self.progress + seconds * self.STEPS_PER_SECOND)
         if self.progress >= 1:
-            self.progress %= 1
-            self.step()
+            # Both warehouses wait for each other, so that they stay in step.
+            for sim, view in zip(self.sims, self.views):
+                view.planning = not sim.prepare(seconds=0.03)
+            if not any(view.planning for view in self.views):
+                self.step()
+                self.progress = 0.0
 
     def draw(self):
         for view in self.views:
             view.draw(self.progress)
 
+    def act(self, action):
+        if action in ("online", "offline"):
+            return self.restart(action)
+        if action in ("order", "urgent order"):  # the same new order in every warehouse
+            shelf = random.choice(sorted(self.sims[0].grid.access))
+            for sim in self.sims:
+                sim.new_order(shelf, urgent=action == "urgent order")
+        for sim in self.sims:
+            if action == "add robot":
+                sim.add_robot()
+            elif action == "remove robot":
+                sim.remove_robot()
+
     def key(self, key):
+        actions = {"plus": "add robot", "minus": "remove robot", "n": "order", "u": "urgent order",
+                   "o": "online" if self.arrival == "offline" else "offline"}
         if key == "p":
             for view in self.views:
                 view.show_paths = not view.show_paths
-        elif key == "n":
-            for sim in self.sims:
-                sim.new_order()
+        elif key in actions:
+            self.act(actions[key])
 
     def click(self, pixel):
-        cell = self.views[0].cell_at(pixel) if len(self.views) == 1 else None
-        if cell:
-            self.sims[0].new_order(cell)
+        if len(self.views) > 1:
+            return
+        view, sim = self.views[0], self.sims[0]
+        action, cell = view.action_at(pixel), view.cell_at(pixel)
+        if action:
+            self.act(action)
+        elif cell in sim.grid.access:
+            here = [o for o in sim.orders_open if o.shelf == cell]
+            ordinary = [o for o in here if not o.urgent]
+            if ordinary:
+                sim.make_urgent(ordinary[0])
+            elif not here:
+                sim.new_order(cell, urgent=False)
 
     def stats(self):
         return [s.stats() for s in self.sims]
@@ -178,7 +243,8 @@ def run_window(args):
     state = {"speed": 1.0, "paused": False, "last": time.perf_counter()}
 
     def on_key(event):
-        key = event.keysym.lower()
+        # "=" shares a key with "+" on many keyboards, so it needs no Shift.
+        key = {"+": "plus", "=": "plus", "-": "minus"}.get(event.char, event.keysym.lower())
         if key in ("escape", "q"):
             root.destroy()
         elif key == "space":
@@ -188,7 +254,7 @@ def run_window(args):
         elif key == "down":
             state["speed"] = max(state["speed"] / 1.5, 0.2)
         else:
-            if key == "n" and args.mode == "demo":
+            if key in ("n", "plus", "minus") and args.mode == "demo":
                 canvas.delete("all")  # the new problem draws its own background
             scene.key(key)
 
@@ -273,10 +339,9 @@ def save(args):
 def run_headless(args):
     if args.mode == "demo":
         return [Problem(load_map(args.map), args.robots, args.seed).stats()]
-    planners = ["independent", "cbs"] if args.mode == "compare" else [args.planner]
     results = []
-    for planner in planners:
-        sim = Simulation(load_map(args.map), args.robots, args.orders, planner, args.seed)
+    for _, planner, arrival in WarehouseScene.SIDE_BY_SIDE.get(args.mode, [(None, None, None)]):
+        sim = make_simulation(args, args.robots, planner, arrival or args.arrival)
         while not sim.finished and sim.time < MAX_STEPS:
             sim.step()
         results.append(sim.stats())

@@ -121,9 +121,9 @@ def test_cbs_matches_brute_force_optimum():
 def test_auction_urgent_first_and_nearest_wins():
     grid = Grid(["H.....D", ".#...#."])
     robots = [Robot(0, (0, 0), (0, 0)), Robot(1, (4, 0), (4, 0))]
-    low = Order(0, (1, 1), (0, 1), (6, 0), 0.1, 0)
-    urgent = Order(1, (5, 1), (4, 1), (6, 0), 0.9, 0)
-    awards = run_auction(grid, robots, [low, urgent], now=0)
+    low = Order(0, (1, 1), (0, 1), (6, 0), False, 0)
+    urgent = Order(1, (5, 1), (4, 1), (6, 0), True, 0)
+    awards = run_auction(grid, robots, [low, urgent])
     assert [(r.id, o.id) for r, o, _ in awards] == [(1, 1), (0, 0)]
 
 
@@ -135,3 +135,128 @@ def test_same_seed_same_run():
             sim.step()
         runs.append((sim.time, sim.distance, sim.log))
     assert runs[0] == runs[1]
+
+
+def run_safely(sim, action=lambda sim: None):
+    """Run to the end, checking raw positions and calling `action` before each step."""
+    while not sim.finished and sim.time < 3000:
+        action(sim)
+        before = {r.id: r.cell for r in sim.robots}
+        sim.step()
+        after = {r.id: r.cell for r in sim.robots}
+        assert len(set(after.values())) == len(after), "two robots share a cell"
+        moves = {(before[i], after[i]) for i in after if before[i] != after[i]}
+        assert not any((b, a) in moves for a, b in moves), "two robots swapped places"
+        assert all(b in sim.grid.neighbours[a] for a, b in moves)
+        for robot in sim.robots:  # nobody collects a box that has not arrived
+            assert not (robot.committed and robot.order.created > sim.time)
+    assert sim.finished
+    assert sorted(o.id for o, _ in sim.delivered) == list(range(sim.next_id))
+
+
+@pytest.mark.parametrize("planner", ["cbs", "prioritized"])
+@pytest.mark.parametrize("name", MAPS)
+@pytest.mark.parametrize("seed", range(3))
+def test_offline_run_follows_one_timetable(name, planner, seed):
+    grid = load(name)
+    sim = Simulation(grid, min(8, len(grid.homes)), 25, planner, seed, arrival="offline")
+    run_safely(sim)
+    assert len(sim.plan_times) == 1, "nothing unexpected happened, so one plan is enough"
+
+
+def test_same_orders_online_and_offline():
+    seen = []
+    for arrival in ("online", "offline"):
+        sim = Simulation(load("small"), 6, 25, seed=3, arrival=arrival)
+        run_safely(sim)
+        seen.append(sorted((o.id, o.shelf, o.access, o.dock, o.urgent, o.created) for o, _ in sim.delivered))
+    assert seen[0] == seen[1]
+
+
+def test_online_does_not_know_future_orders():
+    sim = Simulation(load("small"), 4, 25, seed=3)
+    while not sim.finished:
+        assert all(o.created <= sim.time for o in sim.orders_open)
+        sim.step()
+
+
+def test_knowing_the_orders_helps():
+    def average(arrival):
+        total = 0
+        for seed in range(10):
+            sim = Simulation(load("small"), 6, 30, seed=seed, arrival=arrival)
+            while not sim.finished:
+                sim.step()
+            total += sum(done - o.created for o, done in sim.delivered)
+        return total
+    assert average("offline") < average("online")
+
+
+@pytest.mark.parametrize("arrival", ["online", "offline"])
+@pytest.mark.parametrize("name", ["warehouse", "small"])
+@pytest.mark.parametrize("seed", range(3))
+def test_robots_and_orders_can_change_while_running(name, arrival, seed):
+    rng = random.Random(seed)
+
+    def meddle(sim):
+        if sim.time > 60 or rng.random() > 0.15:
+            return
+        choice = rng.randrange(4)
+        if choice == 0:
+            sim.add_robot()
+        elif choice == 1:
+            sim.remove_robot()
+        elif choice == 2:
+            sim.new_order(urgent=rng.random() < 0.5)
+        elif sim.orders_open:
+            sim.make_urgent(rng.choice(sim.orders_open))
+
+    run_safely(Simulation(load(name), 5, 20, seed=seed, arrival=arrival), meddle)
+
+
+@pytest.mark.parametrize("arrival", ["online", "offline"])
+def test_fleet_size_limits(arrival):
+    sim = Simulation(load("small"), 7, 10, arrival=arrival)
+    assert sim.add_robot() and sim.add_robot() is None  # 8 parking spots
+    for _ in range(7):
+        assert sim.remove_robot()
+    assert sim.remove_robot() is None  # one always stays
+    run_safely(sim)
+    assert len([r for r in sim.robots if not r.leaving]) == 1
+
+
+def test_urgent_order_takes_over_a_robot():
+    grid = Grid(["H........D", ".#.....#.."])
+    sim = Simulation(grid, robots=1, orders=0)
+    ordinary = sim.new_order((7, 1), urgent=False)
+    sim.step()
+    assert sim.robots[0].order is ordinary
+    urgent = sim.new_order((1, 1), urgent=True)
+    sim.step()
+    assert sim.robots[0].order is urgent and sim.waiting == [ordinary]
+    run_safely(sim)
+    assert [o for o, _ in sim.delivered] == [urgent, ordinary]
+
+
+@pytest.mark.parametrize("arrival", ["online", "offline"])
+def test_urgent_orders_are_faster(arrival):
+    waits = {True: [], False: []}
+    for seed in range(8):
+        sim = Simulation(load("small"), 5, 30, seed=seed, arrival=arrival)
+        while not sim.finished:
+            sim.step()
+        for order, done in sim.delivered:
+            waits[order.urgent].append(done - order.created)
+    assert sum(waits[True]) / len(waits[True]) < 0.7 * sum(waits[False]) / len(waits[False])
+
+
+def test_planning_in_small_pieces_gives_the_same_run():
+    whole, pieces = (Simulation(load("small"), 6, 20, seed=2, arrival="offline") for _ in range(2))
+    rounds = 0
+    while not pieces.finished:
+        while not pieces.prepare(seconds=0):
+            rounds += 1
+        pieces.step()
+        whole.step()
+        assert [r.cell for r in whole.robots] == [r.cell for r in pieces.robots]
+    assert rounds > 10
