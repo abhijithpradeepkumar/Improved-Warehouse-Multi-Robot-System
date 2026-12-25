@@ -1,0 +1,3 @@
+# Only needed for recording (--save). The simulator itself needs no libraries.
+pygame-ce>=2.5
+Pillow>=10
